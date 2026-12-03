@@ -9,7 +9,7 @@ description = "An integration package connecting Milvus and LangChain"
 authors = []
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10,<4.0"
+requires-python = ">=3.11,<4.0"
 dependencies = [
     "pymilvus>=3.0.0",
     "milvus-lite>=3.1.0; sys_platform != 'win32'",
