@@ -2399,10 +2399,11 @@ class Milvus(VectorStore):
 
         if not ids:
             self.add_documents(documents=documents, **kwargs)
-        else:
-            assert len(set(ids)) == len(
-                documents
-            ), "Different lengths of documents and unique ids are provided."
+            return
+
+        assert len(set(ids)) == len(
+            documents
+        ), "Different lengths of documents and unique ids are provided."
 
         embeddings_functions: List[EmbeddingType] = self._as_list(self.embedding_func)
         embeddings: List = []
