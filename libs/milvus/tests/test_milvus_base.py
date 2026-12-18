@@ -279,6 +279,22 @@ class TestMilvusBase(ABC):
         assert res[0]["id"] == 1
         assert res[1]["id"] == 3
 
+    @pytest.mark.parametrize("ids", [None, []])
+    def test_milvus_upsert_without_ids(self, ids: Optional[List[str]]) -> None:
+        """Test upsert with ids=None or ids=[] inserts once without raising."""
+        metadatas = [{"id": i} for i in range(len(fake_texts))]
+        docsearch = self._milvus_from_texts(metadatas=metadatas, auto_id=True)
+        documents = [
+            Document(page_content="added_1", metadata={"id": 10}),
+            Document(page_content="added_2", metadata={"id": 11}),
+        ]
+        docsearch.upsert(ids=ids, documents=documents)
+        res = docsearch.client.query(
+            collection_name=docsearch.collection_name, filter="id in [10,11]"
+        )
+        assert len(res) == 2
+        assert {item["id"] for item in res} == {10, 11}
+
     def test_milvus_enable_dynamic_field(self) -> None:
         """Test end to end construction and enable dynamic field"""
         texts = ["foo", "bar", "baz"]
