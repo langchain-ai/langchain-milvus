@@ -42,6 +42,20 @@ pip install -U langchain-milvus
 
 
 
+## Search a single field in a multi-vector collection
+
+For a store configured with a dense embedding field named `dense` and a BM25
+field named `sparse`, select the dense index explicitly for relevance scores.
+
+```python
+hits = store.similarity_search_with_relevance_scores("refund policy", vector_field="dense")
+docs = store.similarity_search_by_vector(embedding, vector_field="dense")
+```
+
+The async methods accept the same keyword. Omit it for regular hybrid text
+search with `similarity_search_with_score`. Hybrid and BM25 scores do not
+use dense relevance normalization.
+
 ## Contributing
 
 Contributions are welcome! Please see [CONTRIBUTING.md](https://github.com/langchain-ai/langchain-milvus/blob/main/CONTRIBUTING.md) for guidelines.

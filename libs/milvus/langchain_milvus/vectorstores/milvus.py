@@ -1620,6 +1620,34 @@ class Milvus(VectorStore):
         )
         raise e
 
+    def _field_embedding(self, field: str) -> Optional[EmbeddingType]:
+        if field in self._vector_fields_from_function:
+            return None
+        if field not in self._vector_fields_from_embedding:
+            raise ValueError(f"Unknown vector_field: {field!r}")
+        position = self._vector_fields_from_embedding.index(field)
+        return self._as_list(self.embedding_func)[position]  # type: ignore[arg-type]
+
+    def _search_target(
+        self, field: Optional[str], param: Optional[dict]
+    ) -> tuple[str, dict]:
+        fields = self._as_list(self._vector_field)
+        if field is None:
+            if self._is_multi_vector:
+                raise ValueError(
+                    "Specify vector_field when searching by vector "
+                    "in a multi-vector collection."
+                )
+            field = fields[0]
+        if field not in fields:
+            raise ValueError(f"Unknown vector_field: {field!r}")
+        if param is None:
+            params = self._as_list(self.search_params)
+            if len(params) != len(fields):
+                raise ValueError("Expected search parameters for each vector field.")
+            param = params[fields.index(field)]
+        return field, param
+
     def _collection_search(
         self,
         embedding_or_text: List[float] | Dict[int, float] | str,
@@ -1654,23 +1682,12 @@ class Milvus(VectorStore):
             logger.debug("No existing collection to search.")
             return None
 
-        assert not self._is_multi_vector, (
-            "_collection_search does not support multi-vector search. "
-            "You can use _collection_hybrid_search instead."
-        )
-
-        if param is None:
-            assert len(self._as_list(self.search_params)) == 1, (
-                "The number of search params is larger than 1, "
-                "please check the search_params in this Milvus instance."
-            )
-            param = self._as_list(self.search_params)[0]
-
+        field, param = self._search_target(kwargs.pop("vector_field", None), param)
         output_fields = self._get_output_fields()
         col_search_res = self.client.search(
             self.collection_name,
             data=[embedding_or_text],
-            anns_field=self._vector_field,
+            anns_field=field,
             search_params=param,
             limit=k,
             filter=expr,
@@ -1820,6 +1837,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (int, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Omit to keep hybrid search.
             kwargs: MilvusClient.search() keyword arguments.
 
         Returns:
@@ -1853,6 +1872,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (int, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Required for multi-vector collections.
             kwargs: MilvusClient.search() keyword arguments.
 
         Returns:
@@ -1890,6 +1911,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (float, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Omit to keep hybrid search.
             kwargs: MilvusClient.search() or hybrid_search() keyword arguments.
 
         Returns:
@@ -1899,7 +1922,23 @@ class Milvus(VectorStore):
             logger.debug("No existing collection to search.")
             return []
 
-        if self._is_multi_vector:
+        field = kwargs.get("vector_field")
+        if field is not None:
+            if isinstance(param, list):
+                raise ValueError(
+                    "Pass a single search parameter dict for vector_field."
+                )
+            encoder = self._field_embedding(field)
+            data = query if encoder is None else encoder.embed_query(query)
+            col_search_res = self._collection_search(
+                embedding_or_text=data,
+                k=k,
+                param=param,
+                expr=expr,
+                timeout=timeout,
+                **kwargs,
+            )
+        elif self._is_multi_vector:
             col_search_res = self._collection_hybrid_search(
                 query=query, k=k, param=param, expr=expr, timeout=timeout, **kwargs
             )
@@ -1967,6 +2006,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (float, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Required for multi-vector collections.
             kwargs: MilvusClient.search() keyword arguments.
 
         Returns:
@@ -2119,6 +2160,38 @@ class Milvus(VectorStore):
                 ret.append(documents[x])
         return ret
 
+    def _similarity_search_with_relevance_scores(
+        self, query: str, k: int = 4, **kwargs: Any
+    ) -> list[tuple[Document, float]]:
+        if kwargs.get("vector_field") is None:
+            return super()._similarity_search_with_relevance_scores(query, k, **kwargs)
+        normalize = self._field_relevance_score_fn(kwargs["vector_field"])
+        hits = self.similarity_search_with_score(query, k, **kwargs)
+        return [(doc, normalize(score)) for doc, score in hits]
+
+    async def _asimilarity_search_with_relevance_scores(
+        self, query: str, k: int = 4, **kwargs: Any
+    ) -> list[tuple[Document, float]]:
+        if kwargs.get("vector_field") is None:
+            return await super()._asimilarity_search_with_relevance_scores(
+                query, k, **kwargs
+            )
+        normalize = self._field_relevance_score_fn(kwargs["vector_field"])
+        hits = await self.asimilarity_search_with_score(query, k, **kwargs)
+        return [(doc, normalize(score)) for doc, score in hits]
+
+    def _field_relevance_score_fn(self, field: str) -> Callable[[float], float]:
+        encoder = self._field_embedding(field)
+        index = self._get_index(field)
+        if not index:
+            raise ValueError(f"No index for vector field {field!r}.")
+        params = index["index_param"]
+        if (encoder is not None and self._is_sparse_embedding(encoder)) or str(
+            params.get("index_type")
+        ).startswith("SPARSE"):
+            raise ValueError("No supported normalization function for sparse indexes.")
+        return self._metric_relevance_score_fn(params["metric_type"])
+
     def _select_relevance_score_fn(self) -> Callable[[float], float]:
         """
         The 'correct' relevance function
@@ -2144,6 +2217,24 @@ class Milvus(VectorStore):
                 "Could not determine relevance function."
             )
 
+        if not self.index_params:
+            logger.warning(
+                "No index params provided. Could not determine relevance function. "
+                "Use L2 distance as default."
+            )
+            return self._metric_relevance_score_fn("L2")
+        indexes_params = self._as_list(self.index_params)
+        if len(indexes_params) > 1:
+            raise ValueError(
+                "No supported normalization function for multi vectors. "
+                "Could not determine relevance function."
+            )
+        # In the left case, the len of indexes_params is 1.
+        metric_type = indexes_params[0]["metric_type"]
+        return self._metric_relevance_score_fn(metric_type)
+
+    @staticmethod
+    def _metric_relevance_score_fn(metric_type: str) -> Callable[[float], float]:
         def _map_l2_to_similarity(l2_distance: float) -> float:
             """Return a similarity score on a scale [0, 1].
             It is recommended that the original vector is normalized,
@@ -2164,20 +2255,6 @@ class Milvus(VectorStore):
             """
             return (ip_score + 1) / 2.0
 
-        if not self.index_params:
-            logger.warning(
-                "No index params provided. Could not determine relevance function. "
-                "Use L2 distance as default."
-            )
-            return _map_l2_to_similarity
-        indexes_params = self._as_list(self.index_params)
-        if len(indexes_params) > 1:
-            raise ValueError(
-                "No supported normalization function for multi vectors. "
-                "Could not determine relevance function."
-            )
-        # In the left case, the len of indexes_params is 1.
-        metric_type = indexes_params[0]["metric_type"]
         if metric_type == "L2":
             return _map_l2_to_similarity
         elif metric_type in ["IP", "COSINE"]:
@@ -2505,7 +2582,7 @@ class Milvus(VectorStore):
 
     def _remove_forbidden_fields(self, fields: List[str]) -> List[str]:
         """Vector fields are not allowed as default output fields in Milvus."""
-        forbidden_fields = self._as_list(self._vector_field)
+        forbidden_fields = list(self._as_list(self._vector_field))
         for builtin_function in self._as_list(self.builtin_func):
             if builtin_function.type == FunctionType.BM25:
                 forbidden_fields.extend(
@@ -2785,23 +2862,12 @@ class Milvus(VectorStore):
             logger.debug("No existing collection to search.")
             return None
 
-        assert not self._is_multi_vector, (
-            "_acollection_search does not support multi-vector search. "
-            "You can use _acollection_hybrid_search instead."
-        )
-
-        if param is None:
-            assert len(self._as_list(self.search_params)) == 1, (
-                "The number of search params is larger than 1, "
-                "please check the search_params in this Milvus instance."
-            )
-            param = self._as_list(self.search_params)[0]
-
+        field, param = self._search_target(kwargs.pop("vector_field", None), param)
         output_fields = self._get_output_fields()
         col_search_res = await self.aclient.search(
             self.collection_name,
             data=[embedding_or_text],
-            anns_field=self._vector_field,
+            anns_field=field,
             search_params=param,
             limit=k,
             filter=expr,
@@ -2944,6 +3010,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (int, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Omit to keep hybrid search.
             kwargs: MilvusClient.search() keyword arguments.
 
         Returns:
@@ -2977,6 +3045,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (int, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Required for multi-vector collections.
             kwargs: MilvusClient.search() keyword arguments.
 
         Returns:
@@ -3014,6 +3084,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (float, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Omit to keep hybrid search.
             kwargs: MilvusClient.search() or hybrid_search() keyword arguments.
 
         Returns:
@@ -3023,7 +3095,23 @@ class Milvus(VectorStore):
             logger.debug("No existing collection to search.")
             return []
 
-        if self._is_multi_vector:
+        field = kwargs.get("vector_field")
+        if field is not None:
+            if isinstance(param, list):
+                raise ValueError(
+                    "Pass a single search parameter dict for vector_field."
+                )
+            encoder = self._field_embedding(field)
+            data = query if encoder is None else await encoder.aembed_query(query)
+            col_search_res = await self._acollection_search(
+                embedding_or_text=data,
+                k=k,
+                param=param,
+                expr=expr,
+                timeout=timeout,
+                **kwargs,
+            )
+        elif self._is_multi_vector:
             col_search_res = await self._acollection_hybrid_search(
                 query=query, k=k, param=param, expr=expr, timeout=timeout, **kwargs
             )
@@ -3093,6 +3181,8 @@ class Milvus(VectorStore):
             expr (str, optional): Filtering expression. Defaults to None.
             timeout (float, optional): How long to wait before timeout error.
                 Defaults to None.
+            vector_field (str, optional): Search only this field.
+                Required for multi-vector collections.
             kwargs: MilvusClient.search() keyword arguments.
 
         Returns:
