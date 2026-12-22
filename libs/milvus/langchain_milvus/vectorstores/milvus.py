@@ -1626,7 +1626,8 @@ class Milvus(VectorStore):
         if field not in self._vector_fields_from_embedding:
             raise ValueError(f"Unknown vector_field: {field!r}")
         position = self._vector_fields_from_embedding.index(field)
-        return self._as_list(self.embedding_func)[position]  # type: ignore[arg-type]
+        encoders: List[EmbeddingType] = self._as_list(self.embedding_func)
+        return encoders[position]
 
     def _search_target(
         self, field: Optional[str], param: Optional[dict]
